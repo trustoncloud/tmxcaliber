@@ -14,6 +14,12 @@ name: Refresh the vendored API contract
 #   prepare  no secret at all, and is the one job that runs uv
 #   propose  the App token, and installs nothing
 #
+# fetch and propose run in the main-credentials environment, the only place
+# the three secrets are stored. It deploys from main alone: Devbox developers
+# push branches to this repository, and a workflow on a branch must not read
+# them. The schedule runs on main; a manual run started on another branch
+# stops at fetch.
+#
 # Setup that lives in no file (the App, its installation, the three secrets)
 # and the reasoning behind each choice: specs, tmxcaliber/PROCESS.md, "The
 # daily refresh".
@@ -48,6 +54,7 @@ env:
 jobs:
   fetch:
     name: Fetch and compare
+    environment: main-credentials
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -191,6 +198,7 @@ jobs:
 
   propose:
     name: Open, verify and merge the release PR
+    environment: main-credentials
     runs-on: ubuntu-latest
     needs: [fetch, prepare]
     if: github.event_name == 'schedule' || !inputs.dry_run
