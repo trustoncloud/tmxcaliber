@@ -111,6 +111,30 @@ def verify_bundle(root: Path) -> dict[str, str]:
     return files
 
 
+def verify_candidate(candidate: Path, trusted: Path, approved: bool) -> bool:
+    """Check candidate data using trusted code and reviewed expected policy inputs.
+
+    Args:
+        candidate: Separate checkout of the proposed head; never executed.
+        trusted: Default-branch checkout supplying this verifier and manifest.
+        approved: Whether GitHub confirms approval of this exact current PR head.
+
+    Returns:
+        True for a complete authorized snapshot, or False while a changed
+        manifest awaits review. Unchanged snapshots need no additional approval.
+
+    Raises:
+        OSError: A file cannot be read.
+        ValueError: A snapshot is incomplete, redirected, or inconsistent.
+    """
+    verify_bundle(trusted)
+    verify_bundle(candidate)
+    changed = (candidate / MANIFEST_PATH).read_bytes() != (
+        trusted / MANIFEST_PATH
+    ).read_bytes()
+    return not changed or approved
+
+
 def main() -> int:
     """Verify the bundle containing this script and report an actionable failure."""
     try:
