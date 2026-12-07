@@ -58,11 +58,17 @@ def approved_head(repo: str, number: int, head: str) -> bool:
 
 
 def resolve_candidate(repo: str, event: dict[str, policy.Json]) -> tuple[int, str]:
-    """Resolve trusted events through the policy's canonical producer validation."""
+    """Resolve a trusted PR event or a validated eligibility-producer completion."""
     if policy.mapping(event.get("repository")).get("full_name") != repo:
         raise policy.PolicyError("Integrity event repository mismatch")
+    if os.environ["GITHUB_EVENT_NAME"] == "pull_request_target":
+        number = policy.integer(policy.mapping(event.get("pull_request")).get("number"))
+        pr = current_pull(repo, number)
+        return number, policy.text(policy.mapping(pr.get("head")).get("sha"))
     if os.environ["GITHUB_EVENT_NAME"] != "workflow_run":
-        raise policy.PolicyError("Only trusted producer-completion events are accepted")
+        raise policy.PolicyError(
+            "Only trusted PR and producer-completion events are accepted"
+        )
     run_id = policy.integer(policy.mapping(event.get("workflow_run")).get("id"))
     run = policy.validate_origin(repo, run_id)
     branch = policy.text(

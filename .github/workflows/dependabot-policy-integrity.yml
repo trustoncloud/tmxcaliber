@@ -1,6 +1,9 @@
 name: Policy bundle integrity
 
 on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, reopened, synchronize, edited]
   workflow_run:
     workflows: [Dependabot eligibility]
     types: [completed]
@@ -17,7 +20,7 @@ jobs:
       pull-requests: read
       checks: write
     concurrency:
-      group: public-policy-integrity-${{ github.event.workflow_run.head_sha }}
+      group: public-policy-integrity-${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha }}
       queue: max
       cancel-in-progress: false
     steps:
