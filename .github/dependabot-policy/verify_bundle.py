@@ -1,4 +1,4 @@
-"""Check a generated dependency-policy bundle without importing its policy code."""
+"""Verify a generated dependency-policy bundle without importing its policy code."""
 
 from __future__ import annotations
 
