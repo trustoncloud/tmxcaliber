@@ -1,0 +1,63 @@
+name: Dependabot eligibility
+
+# No credentials or pull-request checkout. The trusted workflow_run handler
+# checks that this file matches the default branch before trusting its result.
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, edited]
+  pull_request_review:
+    types: [submitted, dismissed]
+  merge_group:
+    types: [checks_requested]
+
+permissions: {}
+
+jobs:
+  inspect:
+    name: Inspect dependency update
+    if: github.event_name == 'pull_request' && github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      automatic: ${{ steps.classify.outputs.automatic }}
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Read signed Dependabot metadata
+        id: metadata
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+
+      - name: Classify verified metadata
+        id: classify
+        env:
+          ECOSYSTEM: ${{ steps.metadata.outputs.package-ecosystem }}
+          UPDATE_TYPE: ${{ steps.metadata.outputs.update-type }}
+          DEPENDENCY_NAMES: ${{ steps.metadata.outputs.dependency-names }}
+        run: |
+          test -n "$ECOSYSTEM"
+          test -n "$DEPENDENCY_NAMES"
+          automatic=false
+          if [ "$ECOSYSTEM" = github_actions ]; then
+            case "$UPDATE_TYPE" in
+              version-update:semver-patch | version-update:semver-minor) automatic=true ;;
+            esac
+          fi
+          echo "automatic=$automatic" >> "$GITHUB_OUTPUT"
+
+  automatic:
+    name: Automatic update candidate
+    needs: inspect
+    if: needs.inspect.outputs.automatic == 'true'
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - run: 'true'
+
+  review:
+    name: Reevaluate current approvals
+    if: github.event_name == 'pull_request_review'
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - run: 'true'

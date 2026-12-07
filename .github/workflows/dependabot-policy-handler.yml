@@ -1,0 +1,115 @@
+name: Dependabot policy handler
+
+# Called by each repository's "Dependabot auto-merge" workflow on workflow_run.
+# The github context, its event, variables and environments are the caller's;
+# the code is this repository's default branch. It executes no pull-request code
+# and consumes no artifacts or caches from the originating workflow.
+#
+# The caller passes only the two App keys, by name. Its own job is bound to no
+# environment, so what it passes may be empty; each job below that reads a key
+# is bound to the caller's protected environment, whose secret takes precedence.
+on:
+  workflow_call:
+    secrets:
+      DEPENDABOT_POLICY_APP_PRIVATE_KEY:
+        required: false
+      DEPENDABOT_MERGE_APP_PRIVATE_KEY:
+        required: false
+
+permissions: {}
+
+jobs:
+  publish-policy:
+    if: github.event.workflow_run.event == 'pull_request' || github.event.workflow_run.event == 'pull_request_review' || github.event.workflow_run.event == 'merge_group'
+    concurrency:
+      group: dependabot-policy-${{ github.repository }}-${{ github.event.workflow_run.head_sha }}
+      queue: max
+      cancel-in-progress: false
+    environment: dependabot-automation
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+      checks: read
+    outputs:
+      eligible: ${{ steps.policy.outputs.eligible }}
+      number: ${{ steps.policy.outputs.number }}
+      head: ${{ steps.policy.outputs.head }}
+      review: ${{ steps.policy.outputs.review }}
+    steps:
+      - name: Check out the trusted workflow's policy snapshot
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: .github/dependabot-policy
+          path: policy-source
+
+      - name: Publish the dedicated App's required head check
+        id: policy
+        uses: ./policy-source/.github/dependabot-policy
+        with:
+          app-id: ${{ vars.DEPENDABOT_POLICY_APP_ID }}
+          app-slug: ${{ vars.DEPENDABOT_POLICY_APP_SLUG }}
+          app-client-id: ${{ vars.DEPENDABOT_POLICY_APP_CLIENT_ID }}
+          private-key: ${{ secrets.DEPENDABOT_POLICY_APP_PRIVATE_KEY }}
+
+  enable-auto-merge:
+    needs: publish-policy
+    if: needs.publish-policy.outputs.eligible == 'true'
+    environment: dependabot-automation
+    concurrency:
+      group: dependabot-merge-${{ github.repository }}-${{ needs.publish-policy.outputs.number }}-${{ needs.publish-policy.outputs.head }}
+      queue: max
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Mint an event-triggering merge token
+        id: merge-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.DEPENDABOT_MERGE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.DEPENDABOT_MERGE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-workflows: write
+          permission-checks: read
+          permission-statuses: read
+
+      - name: Enable auto-merge for the verified head
+        env:
+          GH_TOKEN: ${{ steps.merge-token.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ needs.publish-policy.outputs.number }}
+          PR_HEAD: ${{ needs.publish-policy.outputs.head }}
+        run: gh pr merge "$PR_NUMBER" --auto --squash --match-head-commit "$PR_HEAD"
+
+  # Optional: an unset DEPENDABOT_REVIEWER repository variable leaves the update
+  # waiting with only its pending required check, which notifies nobody.
+  request-review:
+    needs: publish-policy
+    if: needs.publish-policy.outputs.review == 'true' && vars.DEPENDABOT_REVIEWER != ''
+    environment: dependabot-automation
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Mint a review-request token
+        id: review-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.DEPENDABOT_MERGE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.DEPENDABOT_MERGE_APP_PRIVATE_KEY }}
+          permission-pull-requests: write
+
+      - name: Request the approval the update still needs
+        env:
+          GH_TOKEN: ${{ steps.review-token.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ needs.publish-policy.outputs.number }}
+          REVIEWER: ${{ vars.DEPENDABOT_REVIEWER }}
+        run: gh api --method POST "repos/$GH_REPO/pulls/$PR_NUMBER/requested_reviewers" -f "reviewers[]=$REVIEWER" --silent

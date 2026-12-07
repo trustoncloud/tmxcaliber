@@ -1,0 +1,93 @@
+name: Dependabot update policy
+description: >-
+  Validate a Dependabot eligibility run, then publish the dedicated App's
+  required "Dependency update policy" check for its head.
+
+# Called only by .github/workflows/handler.yml in this repository, inside a job
+# bound to the caller's protected publisher environment. The handler script
+# ships with this action, so the code that runs is the code at this ref; no
+# checkout of the calling repository is needed or made.
+inputs:
+  app-id:
+    description: Numeric ID of the dedicated check-publisher App.
+    required: true
+  app-slug:
+    description: Slug of the dedicated check-publisher App.
+    required: true
+  app-client-id:
+    description: Client ID of the dedicated check-publisher App.
+    required: true
+  private-key:
+    description: The publisher App's private key, from the protected environment.
+    required: true
+
+outputs:
+  eligible:
+    description: Whether the anchor pull request may enable auto-merge.
+    value: ${{ steps.policy.outputs.eligible }}
+  number:
+    description: The anchor pull request number.
+    value: ${{ steps.policy.outputs.number }}
+  head:
+    description: The head SHA the verdict describes.
+    value: ${{ steps.policy.outputs.head }}
+  review:
+    description: Whether to request the configured reviewer's approval.
+    value: ${{ steps.policy.outputs.review }}
+
+runs:
+  using: composite
+  steps:
+    - name: Use the supported Python runtime
+      uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
+      with:
+        python-version: '3.14'
+        enable-cache: false
+
+    - name: Validate the origin before using publisher credentials
+      id: origin
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+        POLICY_APP_ID: ${{ inputs.app-id }}
+        POLICY_APP_SLUG: ${{ inputs.app-slug }}
+        POLICY_APP_CLIENT_ID: ${{ inputs.app-client-id }}
+      run: uv run --no-project --python 3.14 python -I "$GITHUB_ACTION_PATH/dependabot_policy.py" --validate
+
+    - name: Mint the dedicated check publisher token
+      if: steps.origin.outputs.validated == 'true'
+      id: policy-token
+      uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+      with:
+        client-id: ${{ steps.origin.outputs.client_id }}
+        private-key: ${{ inputs.private-key }}
+        permission-contents: read
+        permission-pull-requests: read
+        permission-actions: read
+        permission-checks: write
+
+    # Separate, and allowed to fail, so a missing Members grant on the App can
+    # only leave an approved update unverified, never the check every head needs.
+    - name: Mint the approver team read token
+      if: steps.origin.outputs.validated == 'true'
+      id: team-token
+      continue-on-error: true
+      uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+      with:
+        client-id: ${{ steps.origin.outputs.client_id }}
+        private-key: ${{ inputs.private-key }}
+        permission-members: read
+
+    - name: Publish the dedicated App's required head check
+      id: policy
+      shell: bash
+      env:
+        GH_TOKEN: ${{ steps.policy-token.outputs.token }}
+        GH_REPO: ${{ github.repository }}
+        POLICY_APP_ID: ${{ inputs.app-id }}
+        POLICY_APP_SLUG: ${{ inputs.app-slug }}
+        POLICY_APP_CLIENT_ID: ${{ inputs.app-client-id }}
+        ACTUAL_POLICY_APP_SLUG: ${{ steps.policy-token.outputs.app-slug }}
+        APPROVER_TEAM_TOKEN: ${{ steps.team-token.outputs.token }}
+      run: uv run --no-project --python 3.14 python -I "$GITHUB_ACTION_PATH/dependabot_policy.py" --publish

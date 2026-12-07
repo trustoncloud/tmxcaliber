@@ -1,0 +1,70 @@
+name: Policy bundle integrity
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, reopened, synchronize, edited]
+  workflow_run:
+    workflows: [Dependabot eligibility]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  integrity:
+    name: Policy bundle integrity
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+      checks: write
+    concurrency:
+      group: public-policy-integrity-${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha }}
+      queue: max
+      cancel-in-progress: false
+    steps:
+      - name: Check out the trusted workflow snapshot
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: trusted
+          persist-credentials: false
+
+      - name: Use the supported Python runtime
+        uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
+        with:
+          python-version: '3.14'
+          enable-cache: false
+
+      - name: Resolve the exact candidate without running its code
+        id: candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: uv run --no-project --python 3.14 python trusted/.github/dependabot-policy/public_integrity.py --resolve
+
+      - name: Check out candidate data separately
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.candidate.outputs.head }}
+          path: candidate
+          persist-credentials: false
+
+      - name: Verify using only the trusted implementation and review state
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_HEAD: ${{ steps.candidate.outputs.head }}
+          PR_NUMBER: ${{ steps.candidate.outputs.number }}
+          INTEGRITY_CHECK_ID: ${{ steps.candidate.outputs.check_id }}
+        run: uv run --no-project --python 3.14 python trusted/.github/dependabot-policy/public_integrity.py --verify
+
+      - name: Keep an interrupted verification blocked
+        if: always() && steps.candidate.outputs.check_id != '' && steps.verify.outcome != 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          INTEGRITY_CHECK_ID: ${{ steps.candidate.outputs.check_id }}
+        run: uv run --no-project --python 3.14 python trusted/.github/dependabot-policy/public_integrity.py --fail

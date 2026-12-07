@@ -61,3 +61,6 @@ coverage.xml
 
 # Aider
 .aider*
+
+# Local work and generated test/build artifacts
+tmp/
