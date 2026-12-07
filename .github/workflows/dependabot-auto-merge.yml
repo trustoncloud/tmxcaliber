@@ -1,0 +1,25 @@
+name: Dependabot auto-merge
+
+# The handler is the generated policy snapshot on the default branch. It executes no
+# pull-request code and consumes no artifacts or caches from the originating
+# workflow. Its jobs bind this repository's own environments and variables.
+# It gets read-only access, no id-token, and only the two App keys it uses.
+on:
+  workflow_run:
+    workflows: [Dependabot eligibility]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  handler:
+    if: vars.DEPENDABOT_POLICY_APP_ID != ''
+    uses: ./.github/workflows/dependabot-policy-handler.yml
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+      checks: read
+    secrets:
+      DEPENDABOT_POLICY_APP_PRIVATE_KEY: ${{ secrets.DEPENDABOT_POLICY_APP_PRIVATE_KEY }}
+      DEPENDABOT_MERGE_APP_PRIVATE_KEY: ${{ secrets.DEPENDABOT_MERGE_APP_PRIVATE_KEY }}

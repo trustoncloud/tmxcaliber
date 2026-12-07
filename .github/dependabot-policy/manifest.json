@@ -1,0 +1,14 @@
+{
+  "format": 1,
+  "source_commit": "be19d5802f94fbe502d7d4007716a45262b097ce",
+  "files": {
+    ".github/dependabot-policy/README.md": "a8eb34488534e1c0464e69e7753449216bfaf49034b4ac47a4a7dbef175c1673",
+    ".github/dependabot-policy/action.yml": "4d3b142c0ec50a14304901eb1250979d946f5ba61777142e7bb1ef3e24cbc0b9",
+    ".github/dependabot-policy/dependabot_policy.py": "22293c117795b43e20e8cb5ec60d7f603014f8376321fcfcda7f9aff773fe452",
+    ".github/dependabot-policy/verify_bundle.py": "cce650ce6c7cc82ecf59d31614626ac5cba919d1ef6f3272a88ce583df25decd",
+    ".github/workflows/dependabot-auto-merge.yml": "e1d006ec4dc8e58487337c963967af51e3a1b65d5c0ea4251e0e1c04d8aa0e8b",
+    ".github/workflows/dependabot-eligibility.yml": "0c733b2441247c43fb2db9341badc173db58db87c70777afc75f7a3b4a268051",
+    ".github/workflows/dependabot-policy-handler.yml": "3123fb7c34e1a301294a1bc524055f39a169cc17b04e3ed6b59b55cc2835eb13",
+    ".github/workflows/dependabot-policy-integrity.yml": "b51b17d97b3eac604a4739da54d898e62f3df08d7867e0d1132c91b741b6f2e8"
+  }
+}

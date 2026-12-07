@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tmxcaliber"
-version = "0.15.4"
+version = "0.15.5"
 description = "CLI utility to filter down one or more TrustOnCloud ThreatModels and get more refined information."
 readme = "README.md"
 requires-python = ">=3.11.5"
@@ -79,6 +79,7 @@ tmxcaliber = [
 [tool.ruff]
 line-length = 88
 target-version = "py311"
+extend-exclude = [".github/dependabot-policy"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "W", "UP", "B", "SIM", "RUF"]
