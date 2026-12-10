@@ -11,6 +11,7 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import quote
 
 type Json = str | int | float | bool | list[Json] | dict[str, Json] | None
 POLICY_CHECK = "Dependency update policy"
@@ -44,6 +45,11 @@ APPROVER_TEAM = "main-approvers"
 #: token so that a missing Members grant can fail only an approved update.
 TEAM_TOKEN = "APPROVER_TEAM_TOKEN"
 WAITING_REASON = f"A current-head approval from {APPROVER_TEAM} is required"
+#: The conclusion of a reevaluation whose pull request closed while it ran. A
+#: required check passes only as success, skipped or neutral, so a cancelled
+#: check blocks the head as a failed one does, without reporting a problem.
+CANCELLED = "cancelled"
+CLOSED_REASON = "The pull request closed before its reevaluation finished"
 #: Seconds to wait before each repeat of a GitHub API request that failed with a
 #: server error or with no HTTP status at all, so a brief GitHub fault does not
 #: block a head. A longer outage still fails closed. The script runs twice in
@@ -57,6 +63,26 @@ HTTP_STATUS = re.compile(r"\bHTTP (\d{3})\b")
 
 class PolicyError(Exception):
     """Reject missing, stale, or unverifiable authority without approving a head."""
+
+
+class Superseded(Exception):
+    """The run's pull request merged or closed before the policy evaluated it.
+
+    Not a PolicyError, because nothing is refused: a closed pull request cannot
+    merge, and reopening one starts a new evaluation, so the event needs no
+    verdict.
+    """
+
+    def __init__(self, numbers: list[int]) -> None:
+        """Name the closed pull requests the run identified.
+
+        Args:
+            numbers: The run's pull requests, all of them closed.
+        """
+        listed = ", ".join(f"#{number}" for number in numbers)
+        super().__init__(
+            f"No verdict needed: pull request {listed} closed before evaluation"
+        )
 
 
 def mapping(value: Json) -> dict[str, Json]:
@@ -292,8 +318,53 @@ def matching_pr(repo: str, pr: dict[str, Json], head: str, branch: str) -> bool:
     )
 
 
+def from_source(pr: dict[str, Json], state: str, source: str, ref: str) -> bool:
+    """Return whether a PR in this state comes from the run's repository and branch.
+
+    The state is compared first, so a PR in another state is never read further:
+    a closed fork PR whose repository was deleted has no head repository.
+    """
+    return (
+        pr.get("state") == state
+        and mapping(pr.get("head")).get("ref") == ref
+        and mapping(mapping(pr.get("head")).get("repo")).get("full_name") == source
+    )
+
+
+def closed_from_source(repo: str, run: dict[str, Json], branch: str) -> list[int]:
+    """Return the closed PRs that proposed the run's head from its source branch.
+
+    Closed PRs are listed by the run's head branch: GitHub's commit association
+    lists a merged PR but omits one closed without merging.
+    """
+    sha = run_head(run)
+    source_repo = text(mapping(run.get("head_repository")).get("full_name"))
+    source_branch = text(run.get("head_branch"))
+    label = quote(f"{source_repo.split('/')[0]}:{source_branch}", safe="")
+    numbers = [
+        integer(summary.get("number"))
+        for summary in entries(
+            f"repos/{repo}/pulls?state=closed&head={label}&per_page=100"
+        )
+        if matching_pr(repo, summary, sha, branch)
+    ]
+    closed: list[int] = []
+    for number in sorted(numbers):
+        pr = mapping(gh([f"repos/{repo}/pulls/{number}"]))
+        if matching_pr(repo, pr, sha, branch) and from_source(
+            pr, "closed", source_repo, source_branch
+        ):
+            closed.append(number)
+    return closed
+
+
 def load_context(repo: str, run: dict[str, Json], branch: str) -> Context:
-    """Resolve same-repository and fork PRs from live GitHub data, or reject."""
+    """Resolve same-repository and fork PRs from live GitHub data, or reject.
+
+    Raises:
+        Superseded: No open PR is left, and the run's own PR merged or closed.
+        PolicyError: The run identifies no current PR head, or more than one.
+    """
     sha = run_head(run)
     source_repo = text(mapping(run.get("head_repository")).get("full_name"))
     source_branch = text(run.get("head_branch"))
@@ -313,18 +384,26 @@ def load_context(repo: str, run: dict[str, Json], branch: str) -> Context:
         if matching_pr(repo, pr, sha, branch):
             related.append(pr)
     candidates = [
-        pr
-        for pr in related
-        if pr.get("state") == "open"
-        and mapping(pr.get("head")).get("ref") == source_branch
-        and mapping(mapping(pr.get("head")).get("repo")).get("full_name") == source_repo
+        pr for pr in related if from_source(pr, "open", source_repo, source_branch)
     ]
     associations = run.get("pull_requests")
     if not isinstance(associations, list):
         raise PolicyError("Missing run PR associations")
-    if associations:
-        numbers = {integer(mapping(value).get("number")) for value in associations}
-        candidates = [pr for pr in candidates if integer(pr.get("number")) in numbers]
+    anchors = {integer(mapping(value).get("number")) for value in associations}
+    if anchors:
+        candidates = [pr for pr in candidates if integer(pr.get("number")) in anchors]
+    if not candidates:
+        # An approval can put a PR into the merge queue, which may merge it
+        # before this run starts, and Dependabot closes a PR it supersedes.
+        # Only a positive match ends quietly; a moved head or a PR that cannot
+        # be found stays a refusal below.
+        closed = [
+            number
+            for number in closed_from_source(repo, run, branch)
+            if not anchors or number in anchors
+        ]
+        if closed:
+            raise Superseded(closed)
     if len(candidates) != 1:
         raise PolicyError("The run no longer identifies one current PR head")
     author = mapping(candidates[0].get("user"))
@@ -734,6 +813,11 @@ def publish_verdict(repo: str, run_id: int, app: App) -> Decision:
     The error names its cause for the job log: a PolicyError's own message, which
     this module writes and which never quotes a response, or else only the
     exception's type. The check itself keeps one fixed title.
+
+    Raises:
+        Superseded: The PR closed during the reevaluation, whose check is then
+            completed as cancelled, still blocking the head.
+        PolicyError: The reevaluation failed, and its check is completed red.
     """
     run = validate_origin(repo, run_id)
     head = run_head(run)
@@ -742,6 +826,9 @@ def publish_verdict(repo: str, run_id: int, app: App) -> Decision:
         branch = text(mapping(gh([f"repos/{repo}"])).get("default_branch"))
         require_live_rule(repo, branch, app)
         decision = evaluate_run(repo, run, branch)
+    except Superseded:
+        publish(repo, Decision(0, head, False, CANCELLED, CLOSED_REASON), app, check_id)
+        raise
     except (PolicyError, OSError, KeyError, ValueError, TypeError) as exc:
         publish(
             repo,
@@ -794,6 +881,11 @@ def main(argv: list[str] | None = None) -> int:
             )
         with Path(os.environ["GITHUB_OUTPUT"]).open("a") as stream:
             stream.write(output)
+    except Superseded as exc:
+        # Writing no output skips every later step: nothing validated, nothing
+        # eligible, no review to request.
+        print(f"::notice title={POLICY_CHECK}::{exc}")
+        return 0
     except (PolicyError, OSError, KeyError, ValueError) as exc:
         print(f"Dependency policy refused the event: {exc}", file=sys.stderr)
         return 1
