@@ -80,6 +80,7 @@ runs:
         permission-members: read
 
     - name: Publish the dedicated App's required head check
+      if: steps.origin.outputs.validated == 'true'
       id: policy
       shell: bash
       env:
