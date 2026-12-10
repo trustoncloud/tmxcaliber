@@ -36,6 +36,14 @@ AUTOMATIC_TYPES = frozenset(
 #: dependabot/fetch-metadata matches it.
 METADATA = re.compile(r"^-{3}\n(.*?)\n^\.{3}$", re.MULTILINE | re.DOTALL)
 NUMERIC_VERSION = re.compile(r"v?(\d+(?:\.\d+)*)")
+#: The commit subject Dependabot writes for one dependency declared as a range
+#: with no locked version, after any configured prefix and before the directory
+#: suffix it adds outside the root. dependabot/fetch-metadata reads versions
+#: from it too, but this accepts only a floor or an exact pin.
+REQUIREMENT_SUBJECT = re.compile(
+    r"(?:.+ )?[Uu]pdate (\S+) requirement from (>=|==)(\S+) to (>=|==)(\S+)"
+    r"(?: in /\S*)?"
+)
 EVENTS = {"pull_request", "pull_request_review", "merge_group"}
 #: The team, in the repository's organization, whose approval completes an
 #: update that is not automatic. It is also the team named by a repository's
@@ -462,13 +470,35 @@ def metadata_entries(message: str) -> list[dict[str, str]] | None:
     return found or None
 
 
+def requirement_versions(message: str, name: str | None) -> list[tuple[str, str]]:
+    """Read the versions from the subject of a requirement update.
+
+    Dependabot titles an update to a dependency that has no locked version
+    "update NAME requirement from OLD to NEW" and gives it no update-type. Only
+    a floor (>=) or an exact pin (==) kept on both sides states versions here.
+    Any other range, such as ~=, ^ or one with an upper bound, and a subject
+    Dependabot shortened by dropping its versions, states none.
+
+    Args:
+        message: The full commit message.
+        name: The dependency-name of the single metadata entry.
+
+    Returns:
+        One (old, new) version pair, or an empty list.
+    """
+    subject = REQUIREMENT_SUBJECT.fullmatch(message.split("\n", 1)[0])
+    if subject is None or subject[1] != name or subject[2] != subject[4]:
+        return []
+    return [(subject[3], subject[5])]
+
+
 def derived_type(message: str, entry: dict[str, str], single: bool) -> str:
     """Grade an entry that has no update-type from the versions the message states.
 
-    Security updates omit update-type, and dependabot/fetch-metadata then
-    compares the stated versions. This does the same, but only for plain
-    numeric versions that go up and agree with the metadata; otherwise it
-    returns no type.
+    Security updates and requirement updates omit update-type, and
+    dependabot/fetch-metadata then compares the stated versions. This does the
+    same, but only for plain numeric versions that go up and agree with the
+    metadata; otherwise it returns no type.
     """
     name = entry.get("dependency-name")
     stated = [
@@ -480,6 +510,7 @@ def derived_type(message: str, entry: dict[str, str], single: bool) -> str:
     ]
     if single:
         stated += re.findall(r"^Bumps .* from (\S+) to (\S+)\.$", message, re.MULTILINE)
+        stated += requirement_versions(message, name)
     if len(stated) != 1:
         return ""
     before, after = stated[0]
