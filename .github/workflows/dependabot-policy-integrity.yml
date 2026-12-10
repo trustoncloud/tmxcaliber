@@ -44,7 +44,9 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: uv run --no-project --python 3.14 python trusted/.github/dependabot-policy/public_integrity.py --resolve
 
+      # A pull request that closed before resolution has no check to verify.
       - name: Check out candidate data separately
+        if: steps.candidate.outputs.check_id != ''
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ steps.candidate.outputs.head }}
@@ -52,6 +54,7 @@ jobs:
           persist-credentials: false
 
       - name: Verify using only the trusted implementation and review state
+        if: steps.candidate.outputs.check_id != ''
         id: verify
         env:
           GH_TOKEN: ${{ github.token }}
