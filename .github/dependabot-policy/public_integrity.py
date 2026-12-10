@@ -11,15 +11,23 @@ import dependabot_policy as policy
 from verify_bundle import verify_bundle, verify_candidate
 
 CHECK_NAME = "Policy bundle integrity"
+CLOSED_TITLE = "The pull request closed before verification finished"
 
 
 def current_pull(repo: str, number: int) -> dict[str, policy.Json]:
-    """Read an open PR targeting the repository's current default branch."""
+    """Read an open PR targeting the repository's current default branch.
+
+    Raises:
+        Superseded: The PR merged or closed, so it needs no verdict.
+        PolicyError: The PR is not open against the current default branch.
+    """
     pr = policy.mapping(policy.gh([f"repos/{repo}/pulls/{number}"]))
     branch = policy.text(
         policy.mapping(policy.gh([f"repos/{repo}"])).get("default_branch")
     )
     head = policy.text(policy.mapping(pr.get("head")).get("sha"))
+    if pr.get("state") == "closed":
+        raise policy.Superseded([number])
     if pr.get("state") != "open" or not policy.matching_pr(repo, pr, head, branch):
         raise policy.PolicyError("The integrity check requires a current open PR")
     return pr
@@ -108,7 +116,12 @@ def main() -> int:
         with Path(os.environ["GITHUB_EVENT_PATH"]).open() as stream:
             event = policy.mapping(json.load(stream))
         verify_bundle(trusted)
-        number, head = resolve_candidate(repo, event)
+        try:
+            number, head = resolve_candidate(repo, event)
+        except policy.Superseded as exc:
+            # Writing no output skips the candidate checkout and verification.
+            print(f"::notice title={CHECK_NAME}::{exc}")
+            return 0
         check = policy.mapping(
             policy.gh(
                 [
@@ -154,6 +167,10 @@ def main() -> int:
             if valid
             else "Waiting for approval of this exact policy snapshot",
         )
+    except policy.Superseded as exc:
+        # Cancelled still blocks a required check, without reporting a problem.
+        update_check(repo, identifier, policy.CANCELLED, CLOSED_TITLE)
+        print(f"::notice title={CHECK_NAME}::{exc}")
     except (OSError, ValueError, policy.PolicyError) as exc:
         update_check(
             repo,
