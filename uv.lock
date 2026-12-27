@@ -825,7 +825,7 @@ wheels = [
 
 [[package]]
 name = "tmxcaliber"
-version = "0.15.12"
+version = "0.15.13"
 source = { editable = "." }
 dependencies = [
     { name = "beautifulsoup4" },
