@@ -9,11 +9,16 @@ import re
 import subprocess
 import sys
 import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote
 
 type Json = str | int | float | bool | list[Json] | dict[str, Json] | None
+type Transport = Callable[[list[str], dict[str, Json] | None, bool], Json]
+_transport: ContextVar[Transport | None] = ContextVar("policy_transport", default=None)
 POLICY_CHECK = "Dependency update policy"
 #: Not a GitHub conclusion: the verdict for a valid update that still needs an
 #: approval. Its check stays in progress, which blocks a required check exactly
@@ -114,6 +119,21 @@ def integer(value: Json) -> int:
     return value
 
 
+@contextmanager
+def use_transport(transport: Transport) -> Iterator[None]:
+    """Route the current evaluation through a service-owned GitHub adapter.
+
+    The adapter receives the fixed policy request, its payload and whether the
+    request requires the separate members-read authority. A failure propagates
+    without trying local credentials. Restore the prior transport on exit.
+    """
+    previous = _transport.set(transport)
+    try:
+        yield
+    finally:
+        _transport.reset(previous)
+
+
 def gh(
     args: list[str], payload: dict[str, Json] | None = None, token: str | None = None
 ) -> Json:
@@ -127,6 +147,9 @@ def gh(
     leaves one extra in-progress run, which the newer run supersedes exactly as
     check_update describes for a waiting run.
     """
+    transport = _transport.get()
+    if transport is not None:
+        return transport(args, payload, token is not None)
     endpoint = args[0]
     attempts = len(RETRY_DELAYS) + 1
     for attempt in range(1, attempts + 1):
@@ -602,7 +625,9 @@ def approver_team(org: str) -> set[str]:
     Raises PolicyError when that token is missing or the team cannot be read,
     so an approval that cannot be checked never counts.
     """
-    token = os.environ.get(TEAM_TOKEN, "")
+    token = (
+        TEAM_TOKEN if _transport.get() is not None else os.environ.get(TEAM_TOKEN, "")
+    )
     if not token:
         raise PolicyError(f"The {APPROVER_TEAM} team cannot be read")
     return {
