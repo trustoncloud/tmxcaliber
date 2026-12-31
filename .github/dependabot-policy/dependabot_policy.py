@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import codecs
 import http.client
 import json
 import os
@@ -12,13 +13,14 @@ import subprocess
 import sys
 import time
 import tomllib
-from collections.abc import Callable, Iterator
+import zlib
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote
 
 type Json = str | int | float | bool | list[Json] | dict[str, Json] | None
 type Transport = Callable[[list[str], dict[str, Json] | None, bool], Json]
@@ -188,10 +190,28 @@ def gh(
         )
         time.sleep(delay)
     try:
+        if "--include" in args:
+            headers, _, body = result.stdout.partition("\n\n")
+            return {"items": json.loads(body), "after": _next_cursor(headers)}
         decoded: Json = json.loads(result.stdout)
         return decoded
     except json.JSONDecodeError as exc:
         raise PolicyError("GitHub returned invalid JSON") from exc
+
+
+def _next_cursor(headers: str) -> str | None:
+    """Extract only GitHub's opaque cursor. Never follow a response URL."""
+    for line in headers.splitlines():
+        key, _, value = line.partition(":")
+        if key.lower() != "link":
+            continue
+        match = re.search(
+            r'<https://api\.github\.com/advisories\?([^>]+)>;\s*rel="next"', value
+        )
+        if match:
+            (cursor,) = parse_qs(match.group(1))["after"]
+            return text(cursor)
+    return None
 
 
 def http_status(stderr: str) -> int | None:
@@ -583,7 +603,7 @@ def metadata_grade(message: str) -> str:
 
 
 _RELEASE = re.compile(r"(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){2}")
-_PACKAGE = re.compile(r"(?:@?[\w.-]+/)?[\w-][\w.-]*", re.ASCII)
+_PACKAGE = re.compile(r"(?:@[\w-][\w.-]*/)?[\w-][\w.-]*", re.ASCII)
 
 
 def affected_since(interval: str, fixed: str) -> str | None:
@@ -682,21 +702,37 @@ def _instant(value: Json) -> datetime:
     return timestamp.astimezone(UTC)
 
 
-def _registry(host: str, path: str) -> dict[str, Json]:
-    """Read bounded metadata over HTTPS without credentials or redirects."""
+@contextmanager
+def _registry_response(
+    host: str, path: str, headers: dict[str, str]
+) -> Iterator[http.client.HTTPResponse]:
+    """Read over HTTPS without credentials or redirects."""
     connection = http.client.HTTPSConnection(host, timeout=8)
     try:
-        connection.request("GET", path)
+        connection.request("GET", path, headers=headers)
         with connection.getresponse() as response:
             if response.status != 200:
                 raise PolicyError("Registry metadata unavailable")
-            limit = 16 * 2**20
-            data = response.read(limit + 1)
-            if len(data) > limit:
-                raise PolicyError("Registry metadata too large")
-        return mapping(json.loads(data))
+            yield response
     finally:
         connection.close()
+
+
+def unique_object(pairs: list[tuple[str, Json]]) -> dict[str, Json]:
+    """Decode JSON field pairs, raising ValueError on ambiguous evidence."""
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Duplicate JSON field")
+    return result
+
+
+def _registry(host: str, path: str) -> dict[str, Json]:
+    with _registry_response(host, path, {"Accept": "application/json"}) as response:
+        limit = 16 * 2**20
+        data = response.read(limit + 1)
+        if len(data) > limit:
+            raise PolicyError("Registry metadata too large")
+        return mapping(json.loads(data, object_pairs_hook=unique_object))
 
 
 _REGISTRY_ERRORS = (
@@ -708,23 +744,232 @@ _REGISTRY_ERRORS = (
     OverflowError,
     RecursionError,
     subprocess.SubprocessError,
+    zlib.error,
 )
 
 
-def _pypi_published(name: str, version: str) -> datetime | None:
-    try:
-        registry = _registry("pypi.org", f"/pypi/{quote(name, safe='')}/{version}/json")
-        info = mapping(registry["info"])
-        files = registry["urls"]
-        if (
-            _package_name("pip", text(info["name"])) != _package_name("pip", name)
-            or info["version"] != version
-            or not isinstance(files, list)
+type PyPIArtifact = tuple[str, str, str]
+type PyPIFiles = dict[tuple[str, str], set[PyPIArtifact]]
+
+
+def _pypi_artifacts(package: dict[str, Json]) -> set[PyPIArtifact]:
+    """Collect every locked (file type, public URL, SHA-256) for a release."""
+    if package.get("source") != {"registry": "https://pypi.org/simple"}:
+        raise PolicyError("Unverified PyPI source")
+    wheels = package.get("wheels", [])
+    if not isinstance(wheels, list):
+        raise PolicyError("Invalid wheel inventory")
+    files = [("bdist_wheel", wheel) for wheel in wheels]
+    if "sdist" in package:
+        files.append(("sdist", package["sdist"]))
+    if not files:
+        raise PolicyError("Missing PyPI artifacts")
+    artifacts: set[PyPIArtifact] = set()
+    for kind, file in files:
+        url = text(mapping(file).get("url"))
+        digest = text(mapping(file).get("hash"))
+        if not url.startswith("https://files.pythonhosted.org/packages/") or not (
+            re.fullmatch(r"sha256:[0-9a-f]{64}", digest)
         ):
-            return None
-        return max(_instant(mapping(f)["upload_time_iso_8601"]) for f in files)
+            raise PolicyError("Unverified PyPI artifact")
+        artifacts.add((kind, url, digest.removeprefix("sha256:")))
+    return artifacts
+
+
+_INDEX_LIMIT = 128 * 2**20
+_INDEX_CHUNK = 64 * 2**10
+
+
+def _index_chunks(response: http.client.HTTPResponse) -> Iterator[str]:
+    """Bound both wire and decoded bytes, including highly compressed indexes."""
+    encoding = response.getheader("Content-Encoding", "identity")
+    if encoding not in ("identity", "gzip"):
+        raise PolicyError("Unsupported index encoding")
+    inflater = zlib.decompressobj(16 + zlib.MAX_WBITS) if encoding == "gzip" else None
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    received = decoded = 0
+    while data := response.read(_INDEX_CHUNK):
+        received += len(data)
+        if received > _INDEX_LIMIT:
+            raise PolicyError("PyPI index too large")
+        while data:
+            if inflater is None:
+                block, data = data, b""
+            else:
+                block = inflater.decompress(data, _INDEX_CHUNK)
+                if inflater.unused_data:
+                    raise PolicyError("Trailing gzip data")
+                data = inflater.unconsumed_tail
+            decoded += len(block)
+            if decoded > _INDEX_LIMIT:
+                raise PolicyError("Decoded PyPI index too large")
+            yield decoder.decode(block)
+    if inflater is not None and not inflater.eof:
+        raise PolicyError("Truncated PyPI index")
+    yield decoder.decode(b"", final=True)
+
+
+def _index_entries(chunks: Iterator[str]) -> Iterator[tuple[str, Json]]:
+    """Stream the Simple API's top-level arrays one JSON record at a time."""
+    decoder = json.JSONDecoder(object_pairs_hook=unique_object)
+    buffer = ""
+    pos = 0
+
+    def more() -> bool:
+        nonlocal buffer, pos
+        if len(buffer) - pos > 4 * _INDEX_CHUNK:
+            raise PolicyError("Oversized PyPI index record")
+        chunk = next(chunks, None)
+        if chunk is None:
+            return False
+        buffer = buffer[pos:] + chunk
+        pos = 0
+        return True
+
+    def peek() -> str:
+        nonlocal pos
+        while True:
+            while pos < len(buffer) and buffer[pos] in " \t\r\n":
+                pos += 1
+            if pos < len(buffer):
+                return buffer[pos]
+            if not more():
+                return ""
+
+    def take(token: str) -> None:
+        nonlocal pos
+        if peek() != token:
+            raise PolicyError("Malformed PyPI index")
+        pos += 1
+
+    def record() -> Json:
+        nonlocal pos
+        peek()
+        while True:
+            try:
+                value, end = decoder.raw_decode(buffer, pos)
+            except json.JSONDecodeError:
+                if more():
+                    continue
+                raise
+            # raw_decode accepts a numeric prefix even when an integer,
+            # fraction or exponent continues in the next chunk. Keep pos
+            # at the start of the number until its delimiter is present.
+            if type(value) in (int, float) and (
+                end == len(buffer) or buffer[end] not in " \t\r\n,]}"
+            ):
+                if more():
+                    continue
+                raise PolicyError("Invalid number in PyPI index")
+            pos = end
+            result: Json = value
+            return result
+
+    take("{")
+    fields: set[str] = set()
+    while True:
+        key = text(record())
+        if key in fields or len(fields) >= 64:
+            raise PolicyError("Ambiguous PyPI index")
+        fields.add(key)
+        take(":")
+        if key in {"projects", "files", "versions"}:
+            take("[")
+            if peek() != "]":
+                while True:
+                    item = record()
+                    if key != "files":
+                        yield key, item
+                    if peek() == "]":
+                        break
+                    take(",")
+            take("]")
+        else:
+            yield key, record()
+        if peek() == "}":
+            break
+        take(",")
+    take("}")
+    if peek():
+        raise PolicyError("Trailing PyPI index data")
+
+
+def _pypi_index(wanted: set[str], project: str | None = None) -> set[str]:
+    """Return only requested names or versions found in an independent index."""
+    path = "/simple/" if project is None else f"/simple/{quote(project, safe='')}/"
+    headers = {
+        "Accept": "application/vnd.pypi.simple.v1+json",
+        "Accept-Encoding": "gzip",
+    }
+    matches: set[str] = set()
+    identity = None
+    with _registry_response("pypi.org", path, headers) as response:
+        for key, item in _index_entries(_index_chunks(response)):
+            if project is None and key == "projects":
+                name = _package_name("pip", text(mapping(item)["name"]))
+                if name in wanted:
+                    matches.add(name)
+            elif project is not None and key == "versions" and text(item) in wanted:
+                matches.add(text(item))
+            elif key == "name":
+                identity = _package_name("pip", text(item))
+    if identity != project:
+        raise PolicyError("Inconsistent PyPI index")
+    return matches
+
+
+def _pypi_uploads(artifacts: PyPIFiles) -> dict[tuple[str, str], datetime]:
+    """Prove all names and versions public before sending version-specific requests."""
+    if not artifacts:
+        return {}
+    required: dict[str, set[str]] = {}
+    for name, version in artifacts:
+        required.setdefault(name, set()).add(version)
+    unknown = set(required)
+    try:
+        for public in _public_names("pip"):
+            unknown.discard(public)
+            if not unknown:
+                break
     except _REGISTRY_ERRORS:
-        return None
+        # The public project directory is independent of advisory availability.
+        unknown = set(required)
+    if unknown and _pypi_index(unknown) != unknown:
+        raise PolicyError("Unverified Python distribution name")
+
+    for name, versions in required.items():
+        if _pypi_index(versions, name) != versions:
+            raise PolicyError("Unverified public PyPI version")
+
+    return {
+        (name, version): _pypi_published(name, version, files)
+        for (name, version), files in artifacts.items()
+    }
+
+
+def _pypi_published(name: str, version: str, locked: set[PyPIArtifact]) -> datetime:
+    """Authenticate the locked files against this exact release before using its age."""
+    registry = _registry("pypi.org", f"/pypi/{quote(name, safe='')}/{version}/json")
+    info = mapping(registry["info"])
+    files = registry["urls"]
+    if (
+        _package_name("pip", text(info["name"])) != _package_name("pip", name)
+        or info["version"] != version
+        or not isinstance(files, list)
+        or not locked
+    ):
+        raise PolicyError("Missing or inconsistent PyPI release")
+    public = {
+        (
+            text(mapping(f)["packagetype"]),
+            text(mapping(f)["url"]),
+            text(mapping(mapping(f)["digests"])["sha256"]),
+        )
+        for f in files
+    }
+    if not locked <= public:
+        raise PolicyError("PyPI artifact mismatch")
+    return max(_instant(mapping(f)["upload_time_iso_8601"]) for f in files)
 
 
 def npm_tarball(name: str, version: str) -> str:
@@ -734,13 +979,16 @@ def npm_tarball(name: str, version: str) -> str:
     )
 
 
-def _npm_names() -> Iterator[str]:
+def _public_names(ecosystem: str) -> Iterator[str]:
     """Discover public names without sending a repository name or version."""
-    endpoint = "advisories?type=reviewed&ecosystem=npm&per_page=100&sort=published"
+    endpoint = (
+        f"advisories?type=reviewed&ecosystem={ecosystem}&per_page=100&sort=published"
+    )
     # Only positive matches count. An older name outside the scan stays private.
-    before = ""
+    cursor = ""
     for _ in range(10):
-        page = gh([endpoint + before])
+        response = mapping(gh([endpoint + cursor, "--include"]))
+        page = response["items"]
         if not isinstance(page, list) or len(page) > 100:
             return
         for row in page:
@@ -754,12 +1002,11 @@ def _npm_names() -> Iterator[str]:
                 continue
             for item in items:
                 package = mapping(mapping(item)["package"])
-                if package.get("ecosystem") == "npm":
-                    yield text(package["name"])
-        if len(page) < 100:
+                if package.get("ecosystem") == ecosystem:
+                    yield _package_name(ecosystem, text(package["name"]))
+        if response.get("after") is None:
             return
-        last = _instant(mapping(page[-1])["published_at"])
-        before = "&published=" + quote("<" + last.strftime("%Y-%m-%dT%H:%M:%SZ"))
+        cursor = "&after=" + quote(text(response["after"]), safe="")
 
 
 @dataclass(frozen=True)
@@ -808,7 +1055,7 @@ class NpmRegistry:
     def __init__(self) -> None:
         # The report already checks this public vendor's bundle by fixed name.
         self._public = {"aws-cdk-lib"}
-        self._names = _npm_names()
+        self._names = _public_names("npm")
         self._packages: dict[str, dict[str, NpmRelease]] = {}
 
     def releases(self, name: str) -> dict[str, NpmRelease]:
@@ -874,11 +1121,94 @@ def _lock_contents(repo: str, path: str, sha: str) -> str:
     return data.decode("utf-8")
 
 
+def _same_npm_installation(
+    installed: str, package: Mapping[str, object], legacy: Mapping[str, object]
+) -> bool:
+    """Compare an npm installation with its v2 legacy artifact and flags."""
+    name = package.get("name", installed)
+    version = package.get("version")
+    if (
+        not isinstance(name, str)
+        or not _PACKAGE.fullmatch(name)
+        or not isinstance(version, str)
+        or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][\w.+-]+)?", version)
+        or package.get("link")
+        or legacy.get("link")
+        or legacy.get("name", name) != name
+    ):
+        return False
+    # npm records an alias's target in the legacy version specifier.
+    expected = version if name == installed else f"npm:{name}@{version}"
+    if legacy.get("version") != expected:
+        return False
+    for field in ("resolved", "integrity"):
+        if field in package or field in legacy:
+            value = package.get(field)
+            if not isinstance(value, str) or not value or value != legacy.get(field):
+                return False
+    for flag in ("dev", "optional", "devOptional", "inBundle"):
+        legacy_flag = "bundled" if flag == "inBundle" else flag
+        flag_value = package.get(flag, False)
+        if (
+            type(flag_value) is not bool
+            or legacy.get(legacy_flag, False) is not flag_value
+        ):
+            return False
+    # The legacy requirements can reflect overrides while packages retains
+    # the original ranges. Compare names here and actual releases by path.
+    required = package.get("dependencies", {})
+    optional = package.get("optionalDependencies", {})
+    requires = legacy.get("requires", {})
+    return (
+        isinstance(required, dict)
+        and isinstance(optional, dict)
+        and isinstance(requires, dict)
+        and requires.keys() == required.keys() | optional.keys()
+    )
+
+
+def supported_npm_lock(lock: Mapping[str, object]) -> bool:
+    """Require a single v3 tree or matching v2 installations at every path."""
+    version = lock.get("lockfileVersion")
+    packages = lock.get("packages")
+    if type(version) is not int or not isinstance(packages, dict):
+        return False
+    if version == 3:
+        return "dependencies" not in lock
+    if version != 2:
+        return False
+
+    # The root project has no corresponding legacy dependency. Match the
+    # installed paths, since the same name can occur at several versions.
+    remaining = set(packages) - {""}
+    pending = [("", lock.get("dependencies"))]
+    while pending:
+        prefix, children = pending.pop()
+        if not isinstance(children, dict):
+            return False
+        for name, legacy in children.items():
+            if not isinstance(name, str) or not _PACKAGE.fullmatch(name):
+                return False
+            path = f"{prefix}node_modules/{name}"
+            package = packages.get(path)
+            if (
+                path not in remaining
+                or not isinstance(package, dict)
+                or not isinstance(legacy, dict)
+                or not _same_npm_installation(name, package, legacy)
+            ):
+                return False
+            remaining.remove(path)
+            if "dependencies" in legacy:
+                pending.append((path + "/", legacy["dependencies"]))
+    return not remaining
+
+
 def _locked_packages(ecosystem: str, data: str) -> dict[str, dict[str, Json]]:
     """Index npm installations by path and unambiguous uv releases by name."""
     if ecosystem == "npm":
-        lock = mapping(json.loads(data))
-        if lock.get("lockfileVersion") not in (2, 3):
+        lock = mapping(json.loads(data, object_pairs_hook=unique_object))
+        if not supported_npm_lock(lock):
             raise PolicyError("Unsupported npm lockfile")
         return {k: mapping(v) for k, v in mapping(lock.get("packages")).items()}
 
@@ -898,7 +1228,7 @@ def _locked_packages(ecosystem: str, data: str) -> dict[str, dict[str, Json]]:
 def _locked_release(
     ecosystem: str, key: str, package: dict[str, Json]
 ) -> tuple[str, str]:
-    """Read the declared source, subject to independent npm integrity checks."""
+    """Read the claimed identity before verifying each artifact separately."""
     version = text(package.get("version"))
     if ecosystem == "npm":
         prefix, marker, installed = key.rpartition("node_modules/")
@@ -907,28 +1237,19 @@ def _locked_release(
             not marker
             or (prefix and not prefix.endswith("/"))
             or package.get("link")
+            or package.get("inBundle")
             or package.get("resolved") != npm_tarball(name, version)
         ):
             raise PolicyError("Unverified npm release")
         return name, version
-    if package.get("source") != {"registry": "https://pypi.org/simple"}:
-        raise PolicyError("Unverified PyPI release")
-    wheels = package.get("wheels", [])
-    if not isinstance(wheels, list):
-        raise PolicyError("Invalid wheel inventory")
-    artifacts = [*wheels]
-    if "sdist" in package:
-        artifacts.append(package["sdist"])
-    for artifact in artifacts:
-        url = text(mapping(artifact).get("url"))
-        if not url.startswith("https://files.pythonhosted.org/packages/"):
-            raise PolicyError("Conflicting PyPI artifact source")
+    if not _RELEASE.fullmatch(version):
+        raise PolicyError("Unsupported PyPI version")
     return key, version
 
 
 def _lock_changes(
     repo: str, commit: dict[str, Json], ecosystem: str
-) -> tuple[set[ReleaseChange], NpmDigests]:
+) -> tuple[set[ReleaseChange], NpmDigests, PyPIFiles]:
     """Require public before/after evidence for every changed or added release."""
     files, parents = commit.get("files"), commit.get("parents")
     if (
@@ -943,12 +1264,20 @@ def _lock_changes(
         raise PolicyError("Invalid lockfile revisions")
     if ecosystem == "npm":
         locks, manifest = {"package-lock.json", "npm-shrinkwrap.json"}, "package.json"
-        fields = ("name", "version", "resolved", "integrity", "link")
+        fields: tuple[str, ...] = (
+            "name",
+            "version",
+            "resolved",
+            "integrity",
+            "link",
+            "inBundle",
+        )
     else:
         locks, manifest = {"uv.lock"}, "pyproject.toml"
         fields = ("name", "version", "source", "sdist", "wheels")
     changes: set[ReleaseChange] = set()
     digests: NpmDigests = {}
+    artifacts: PyPIFiles = {}
     manifests: set[str] = set()
     directories: set[str] = set()
     for item in files:
@@ -980,15 +1309,19 @@ def _lock_changes(
             target, new = _locked_release(ecosystem, key, current)
             if name != target or old == new:
                 raise PolicyError("Unverified release change")
-            if ecosystem == "npm":
-                for version, package in ((old, previous), (new, current)):
+            for version, package in ((old, previous), (new, current)):
+                if ecosystem == "npm":
                     digest = text(package.get("integrity"))
                     if digests.setdefault((name, version), digest) != digest:
                         raise PolicyError("Inconsistent npm integrity")
+                else:
+                    artifacts.setdefault((name, version), set()).update(
+                        _pypi_artifacts(package)
+                    )
             changes.add((name, old, new))
     if not manifests <= directories:
         raise PolicyError("Manifest change without a corresponding lockfile")
-    return changes, digests
+    return changes, digests, artifacts
 
 
 def _ecosystem(bots: list[dict[str, Json]]) -> str:
@@ -1036,10 +1369,11 @@ def _security_hold(
             if not versions or not _PACKAGE.fullmatch(name) or len(name) > 214:
                 return deadline
             releases[(name, *versions)] = not entry.get("update-type")
-        changes, digests = _lock_changes(repo, commit, ecosystem)
+        changes, digests, artifacts = _lock_changes(repo, commit, ecosystem)
         if len(releases) != len(found) or releases.keys() != changes:
             return deadline
-    except PolicyError, OSError, ValueError, RecursionError, subprocess.SubprocessError:
+        uploads = _pypi_uploads(artifacts)
+    except _REGISTRY_ERRORS:
         return deadline
 
     registry = NpmRegistry()
@@ -1054,7 +1388,7 @@ def _security_hold(
         published = (
             registry.releases(name)[new].published
             if ecosystem == "npm"
-            else _pypi_published(name, new)
+            else uploads[name, new]
         )
         holds.append(published + COOLDOWN if published else deadline)
     return max(holds, default=None)
