@@ -59,13 +59,15 @@ REQUIREMENT_SUBJECT = re.compile(
 )
 EVENTS = {"pull_request", "pull_request_review", "merge_group"}
 #: The team, in the repository's organization, whose approval completes an
-#: update that is not automatic. It is also the team named by a repository's
-#: owner-approval ruleset.
+#: update that is not automatic when the default branch's rules require no
+#: team. Otherwise the teams those rules require decide; see required_teams.
 APPROVER_TEAM = "main-approvers"
-#: A read-only token for the approver team, minted apart from the publisher
-#: token so that a missing Members grant can fail only an approved update.
+#: A read-only token for approver teams, minted apart from the publisher token
+#: so that a missing Members grant can fail only an approved update.
 TEAM_TOKEN = "APPROVER_TEAM_TOKEN"
-WAITING_REASON = f"A current-head approval from {APPROVER_TEAM} is required"
+WAITING_REASON = (
+    "A current-head approval from the repository's approver team is required"
+)
 #: The conclusion of a reevaluation whose pull request closed while it ran. A
 #: required check passes only as success, skipped or neutral, so a cancelled
 #: check blocks the head as a failed one does, without reporting a problem.
@@ -1440,32 +1442,138 @@ def producer_grade(context: Context, bots: list[dict[str, Json]]) -> str:
     return "verified" if bots else "invalid"
 
 
-def approver_team(org: str) -> set[str]:
-    """Read the approver team's members with the separate read-only token.
-
-    Raises PolicyError when that token is missing or the team cannot be read,
-    so an approval that cannot be checked never counts.
-    """
+def _team_token(label: str) -> str:
+    """Return the separate read-only team token, or raise PolicyError for none."""
     token = (
         TEAM_TOKEN if _transport.get() is not None else os.environ.get(TEAM_TOKEN, "")
     )
     if not token:
-        raise PolicyError(f"The {APPROVER_TEAM} team cannot be read")
-    return {
-        text(member.get("login"))
-        for member in entries(
-            f"orgs/{org}/teams/{APPROVER_TEAM}/members?role=all&per_page=100",
-            token=token,
+        raise PolicyError(f"{label} cannot be read")
+    return token
+
+
+def _team_members(endpoint: str, label: str) -> set[str]:
+    """Read one team's member logins with the separate read-only token.
+
+    Raises PolicyError when that token is missing or the team cannot be read,
+    so an approval that cannot be checked never counts.
+    """
+    token = _team_token(label)
+    return {text(member.get("login")) for member in entries(endpoint, token=token)}
+
+
+def approver_team(org: str) -> set[str]:
+    """Read the members of APPROVER_TEAM, used where the rules require no team."""
+    return _team_members(
+        f"orgs/{org}/teams/{APPROVER_TEAM}/members?role=all&per_page=100",
+        f"The {APPROVER_TEAM} team",
+    )
+
+
+def required_team(org_id: int, team: int) -> set[str]:
+    """Read the members of a team the live rules name by its numeric ID."""
+    return _team_members(
+        f"organizations/{org_id}/team/{team}/members?role=all&per_page=100",
+        f"The required approver team {team}",
+    )
+
+
+def required_team_writes(org_id: int, team: int, repo: str) -> bool:
+    """Tell whether a required team holds Write on the repository.
+
+    GitHub counts a required team's approvals only while the team itself can
+    write, whatever access its members hold through other grants. Raises
+    PolicyError when the team has no access at all (GitHub answers 404) or
+    cannot be read, so such an approval never counts.
+    """
+    label = f"The required approver team {team}"
+    repository = mapping(
+        gh(
+            [
+                f"organizations/{org_id}/team/{team}/repos/{repo}",
+                "-H",
+                "Accept: application/vnd.github.v3.repository+json",
+            ],
+            token=_team_token(label),
         )
-    }
+    )
+    return mapping(repository.get("permissions")).get("push") is True
+
+
+def required_teams(repo: str, branch: str) -> dict[int, int]:
+    """Return each team the live branch rules require, with its approval count.
+
+    GitHub requires every entry of a pull request rule's required reviewers, so
+    each team returned must reach its own count. An entry that requires no
+    approval adds nothing. An empty result means the rules require no team.
+
+    Raises PolicyError for a reviewer this policy cannot check the way GitHub
+    would: anything but a team, or a team whose file patterns are not exactly
+    ["*"]. That is the one list proven to reach every path, and the one the
+    owner-approval rule carries. Any other list, a negation above all, can
+    leave some path to no team, where APPROVER_TEAM must decide instead. The
+    update then stays blocked instead of counting an approval the rules do not
+    ask for. So does a rule without a type, or a pull request rule without a
+    list of required reviewers: either could hide a required team, and reading
+    it as none would let APPROVER_TEAM decide in that team's place. For the
+    same reason the response must also require this policy's own head check,
+    which every branch it runs on requires: an empty answer could otherwise
+    read as naming no team.
+
+    Trust boundary: the answer is GitHub's own evaluation of every active rule
+    on the branch, at every level, the one require_live_rule already trusts for
+    the head check. Every page is read and a failed request raises. An answer
+    that kept one enforced ruleset and dropped another would be GitHub
+    misreporting its own enforcement, which this policy cannot detect: GitHub's
+    GraphQL reviewDecision ignores rulesets (null on a pull request an active
+    required-reviewer ruleset governs, checked 2027-01-01), so it offers no
+    second source.
+    """
+    required: dict[int, int] = {}
+    complete = False
+    for rule in entries(f"repos/{repo}/rules/branches/{branch}?per_page=100"):
+        kind = text(rule.get("type"))
+        if kind == "required_status_checks":
+            checks = mapping(rule.get("parameters")).get("required_status_checks")
+            if not isinstance(checks, list):
+                raise PolicyError("Expected required checks")
+            complete = complete or any(
+                isinstance(check, dict) and check.get("context") == POLICY_CHECK
+                for check in checks
+            )
+        if kind != "pull_request":
+            continue
+        reviewers = mapping(rule.get("parameters")).get("required_reviewers")
+        if not isinstance(reviewers, list):
+            raise PolicyError("Expected a list of required reviewers")
+        for value in reviewers:
+            entry = mapping(value)
+            count = entry.get("minimum_approvals")
+            if type(count) is int and count == 0:
+                continue
+            minimum = integer(count)
+            reviewer = mapping(entry.get("reviewer"))
+            patterns = entry.get("file_patterns")
+            if reviewer.get("type") != "Team" or patterns != ["*"]:
+                raise PolicyError(
+                    "The live branch rules require a reviewer this policy cannot check"
+                )
+            team = integer(reviewer.get("id"))
+            required[team] = max(required.get(team, 0), minimum)
+    if not complete:
+        raise PolicyError("The live branch rules read do not require the policy check")
+    return required
 
 
 def head_approved(context: Context) -> bool:
-    """Require a current-head approval from a member of the approver team.
+    """Require current-head approvals from the teams the live rules require.
 
-    The reviewer must also be a current repository writer. A change request
-    from any current writer, in the team or not, still blocks the update. The
-    team is read only when an approval at this head would otherwise count.
+    Each required team must hold Write on the repository and reach its own approval
+    count from its members. Where the rules require no team, one approval from a
+    member of APPROVER_TEAM is required. The reviewer must also be a current
+    repository writer. A change request from any current writer, in a team or not,
+    still blocks the update. The rules and teams are read only when an approval at
+    this head would otherwise count.
     """
     latest: dict[str, dict[str, Json]] = {}
     for pr in context.related:
@@ -1499,8 +1607,18 @@ def head_approved(context: Context) -> bool:
         for login, review in latest.items()
         if review.get("state") == "APPROVED" and review.get("commit_id") == context.head
     }
-    return bool(approvers) and bool(
-        approvers & approver_team(context.repo.split("/")[0])
+    if not approvers:
+        return False
+    required = required_teams(context.repo, context.branch)
+    if not required:
+        return bool(approvers & approver_team(context.repo.split("/")[0]))
+    org_id = integer(
+        mapping(mapping(context.run.get("repository")).get("owner")).get("id")
+    )
+    return all(
+        len(approvers & required_team(org_id, team)) >= minimum
+        and required_team_writes(org_id, team, context.repo)
+        for team, minimum in required.items()
     )
 
 
